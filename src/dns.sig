@@ -14,7 +14,12 @@
    compression* (RFC 1035 section 4.1.4): a label whose two high bits are set
    (`0xC0`) is a 14-bit pointer to an earlier offset in the message. `decode`
    resolves these pointers (with loop protection); `encode` emits plain,
-   uncompressed names (always valid on the wire).
+   uncompressed names (always valid on the wire). A name longer than 255 octets
+   on the wire is rejected in both directions.
+
+   In the dotted form a dot or backslash that belongs to a label is written
+   `\.` or `\\`, so distinct wire names never read the same. Encoding also
+   accepts `\DDD` (three decimal digits) for any byte.
 
    Numeric widths. 16-bit fields (id, counts, type, class, preference, ...)
    are plain `int`. 32-bit fields (TTL and the SOA timers) are `Word32.word`
@@ -27,7 +32,9 @@ signature DNS =
 sig
   (* The RDATA of a resource record, by type. The constructor determines the
      wire TYPE code (see `rtypeOf`). `UNKNOWN` preserves any other record's
-     raw RDATA bytes verbatim so arbitrary messages round-trip. *)
+     raw RDATA bytes verbatim so arbitrary messages round-trip, except that the
+     name in a PTR record (TYPE 12) is decompressed: read it with
+     `readName (data, 0)`. *)
   datatype rdata =
       A     of int * int * int * int                 (* IPv4: 4 octets        *)
     | AAAA  of int list                               (* IPv6: 8 16-bit groups *)
@@ -69,7 +76,8 @@ sig
       authority  : rr list,
       additional : rr list }
 
-  (* Raised by `decode` on a truncated or malformed message. *)
+  (* Raised by `decode` and `readName` on truncated or malformed input, and by
+     `encode` and `encodeName` on a value that does not fit its wire field. *)
   exception Dns of string
 
   (* The wire TYPE code for an `rdata` constructor (A=1, NS=2, CNAME=5,
@@ -77,7 +85,9 @@ sig
   val rtypeOf : rdata -> int
 
   (* Encode a domain name to its length-prefixed label form (uncompressed),
-     terminated by the zero-length root label. A trailing dot is ignored. *)
+     terminated by the zero-length root label. A trailing dot is ignored; "" and "."
+     are the root. Raises `Dns` on an empty label elsewhere, a label over 63
+     bytes, a name over 255, or a bad escape. *)
   val encodeName : string -> Word8Vector.vector
 
   (* Read a (possibly compressed) name starting at byte offset `i` of the
