@@ -16,7 +16,7 @@ uncompressed names, which are always valid on the wire.
 
 ## Status
 
-- 117 assertions, green on MLton and Poly/ML, both printing `117 passed, 0 failed`.
+- 185 assertions, green on MLton and Poly/ML, both printing `185 passed, 0 failed`.
 - Basis-library only; deterministic across compilers.
 - Includes a **real captured response packet** (`test/fixtures/example-com-response.bin`,
   an `example.com` A-record reply with two compressed names) decoded in the suite.
@@ -105,13 +105,20 @@ val encode     : message -> Word8Vector.vector
 - **Names.** `encode` emits uncompressed names terminated by the root label
   (`0x00`); a trailing dot is ignored. `decode` resolves `0xC0` compression
   pointers — including chained pointers and pointers inside RDATA (CNAME, NS,
-  MX, SOA) — and guards against pointer loops.
+  MX, SOA) — which must point backwards. A name over 255 octets on the wire is
+  rejected in both directions. A dot or backslash inside a label is written
+  `\.` or `\\` in the dotted form, and `encode` also accepts `\DDD`.
 - **Sections.** Header counts (QD/AN/NS/AR) are derived from the four record
   lists on `encode` and drive parsing on `decode`; they are not stored
   redundantly.
 - **TYPE coverage.** A, AAAA, CNAME, NS, MX, TXT, and SOA are modelled
-  structurally; every other record type round-trips byte-exact via `UNKNOWN`.
-- `decode` raises `Dns msg` on truncated or malformed input.
+  structurally; every other record type keeps its RDATA bytes via `UNKNOWN`.
+  The name in a PTR record (type 12) is decompressed there, so it survives
+  re-encoding; read it with `readName (data, 0)`. Compressed names in other
+  `UNKNOWN` types (such as MINFO) are not resolved.
+- `decode` raises `Dns msg` on truncated or malformed input, including RDATA
+  that does not fill its RDLENGTH exactly. `encode` raises it for a value that
+  does not fit its field (an `opcode` of 16, an A octet of 256, ...).
 
 ## Example
 

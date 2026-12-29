@@ -6,7 +6,8 @@
 
    `decode` resolves message compression (RFC 1035 4.1.4): a label byte whose
    two high bits are set (>= 0xC0) is a 14-bit pointer to an earlier offset in
-   the message; pointers may chain, so a jump counter guards against loops.
+   the message; pointers may chain. Each must point backwards and a name is at
+   most 255 octets, which together rule out loops.
    `encode` always emits plain, uncompressed names (valid on the wire).
 
    16-bit fields are `int`; 32-bit fields (TTL, SOA timers) are `Word32.word`
@@ -52,7 +53,16 @@ struct
   (* ======================= encoding ======================= *)
 
   fun w8 n = Word8.fromInt (n mod 256)
-  fun u16 n = [w8 (n div 256), w8 n]                      (* big-endian 16-bit *)
+
+  (* n, if it fits a field whose largest value is hi *)
+  fun ranged (what, hi) n =
+    if n < 0 orelse n > hi
+    then raise Dns (what ^ " outside 0-" ^ Int.toString hi)
+    else n
+
+  (* big-endian 16-bit *)
+  fun u16 what n =
+    let val n = ranged (what, 0xFFFF) n in [w8 (n div 256), w8 n] end
   fun u32 (w : Word32.word) =                             (* big-endian 32-bit *)
     let
       fun b sh = Word8.fromInt
@@ -61,15 +71,59 @@ struct
 
   fun strBytes s = List.map (fn c => w8 (Char.ord c)) (String.explode s)
 
-  (* labels of a dotted name, dropping empty labels (handles a trailing dot) *)
+  (* RFC 1035 2.3.4: a name is at most 255 octets on the wire, counting length
+     octets and the root label. *)
+  val maxName = 255
+
+  (* A label may hold any byte, so in a dotted name a dot or backslash that
+     belongs to a label is written with a backslash (RFC 1035 5.1). *)
+  fun escapeLabel l =
+    String.translate (fn #"." => "\\." | #"\\" => "\\\\" | c => String.str c) l
+
+  (* The labels of a dotted name: splits at unescaped dots and undoes the
+     escapes (backslash + three decimal digits, or backslash + any other
+     character). One trailing dot is ignored; "" and "." are the root. *)
+  fun labelsOf s =
+    let
+      fun digit c = Char.ord c - Char.ord #"0"
+      fun close (cur, acc) = String.implode (List.rev cur) :: acc
+      fun go ([], cur, acc) = close (cur, acc)
+        | go (#"." :: cs, cur, acc) = go (cs, [], close (cur, acc))
+        | go (#"\\" :: c :: cs, cur, acc) =
+            if not (Char.isDigit c) then go (cs, c :: cur, acc)
+            else
+              (case cs of
+                   d :: e :: rest =>
+                     if Char.isDigit d andalso Char.isDigit e then
+                       go (rest,
+                           Char.chr (ranged ("escaped byte in name", 255)
+                                       (digit c * 100 + digit d * 10 + digit e))
+                             :: cur,
+                           acc)
+                     else raise Dns "bad escape in name"
+                 | _ => raise Dns "bad escape in name")
+        | go ([#"\\"], _, _) = raise Dns "bad escape in name"
+        | go (c :: cs, cur, acc) = go (cs, c :: cur, acc)
+      val labels =
+        case go (String.explode s, [], []) of
+            "" :: rest => rest                         (* trailing dot, or "" *)
+          | ls => ls
+    in
+      if s = "." then []
+      else if List.exists (fn l => l = "") labels
+      then raise Dns "empty label in name"
+      else List.rev labels
+    end
+
   fun nameBytes s =
     let
-      val labels = List.filter (fn l => l <> "")
-                     (String.fields (fn c => c = #".") s)
       fun lab l =
         if size l > 63 then raise Dns "label exceeds 63 bytes"
         else w8 (size l) :: strBytes l
-    in List.concat (List.map lab labels) @ [0w0] end
+      val bs = List.concat (List.map lab (labelsOf s)) @ [0w0]
+    in
+      if List.length bs > maxName then raise Dns "name exceeds 255 bytes" else bs
+    end
 
   fun encodeName s = Word8Vector.fromList (nameBytes s)
 
@@ -80,13 +134,13 @@ struct
 
   fun rdataBytes rd =
     case rd of
-        A (a, b, c, d) => List.map w8 [a, b, c, d]
+        A (a, b, c, d) => List.map (w8 o ranged ("A octet", 255)) [a, b, c, d]
       | AAAA gs =>
           if List.length gs <> 8 then raise Dns "AAAA needs 8 groups"
-          else List.concat (List.map u16 gs)
+          else List.concat (List.map (u16 "AAAA group") gs)
       | CNAME n => nameBytes n
       | NS n => nameBytes n
-      | MX {pref, exchange} => u16 pref @ nameBytes exchange
+      | MX {pref, exchange} => u16 "MX preference" pref @ nameBytes exchange
       | TXT ss => List.concat (List.map charStr ss)
       | SOA {mname, rname, serial, refresh, retry, expire, minimum} =>
           nameBytes mname @ nameBytes rname
@@ -95,26 +149,26 @@ struct
 
   fun packFlags (h : header) =
     (if #qr h then 0x8000 else 0)
-    + (#opcode h) * 0x0800
+    + ranged ("opcode", 15) (#opcode h) * 0x0800
     + (if #aa h then 0x0400 else 0)
     + (if #tc h then 0x0200 else 0)
     + (if #rd h then 0x0100 else 0)
     + (if #ra h then 0x0080 else 0)
-    + (#z h) * 0x0010
-    + (#rcode h)
+    + ranged ("z", 7) (#z h) * 0x0010
+    + ranged ("rcode", 15) (#rcode h)
 
   fun questionBytes (q : question) =
-    nameBytes (#qname q) @ u16 (#qtype q) @ u16 (#qclass q)
+    nameBytes (#qname q) @ u16 "qtype" (#qtype q) @ u16 "qclass" (#qclass q)
 
   fun rrBytes (r : rr) =
     let
       val rdb = rdataBytes (#rdata r)
     in
       nameBytes (#name r)
-      @ u16 (rtypeOf (#rdata r))
-      @ u16 (#class r)
+      @ u16 "rtype" (rtypeOf (#rdata r))
+      @ u16 "class" (#class r)
       @ u32 (#ttl r)
-      @ u16 (List.length rdb)
+      @ u16 "rdata length" (List.length rdb)
       @ rdb
     end
 
@@ -122,11 +176,11 @@ struct
     let
       val h = #header m
       val hdr =
-        u16 (#id h) @ u16 (packFlags h)
-        @ u16 (List.length (#questions m))
-        @ u16 (List.length (#answers m))
-        @ u16 (List.length (#authority m))
-        @ u16 (List.length (#additional m))
+        u16 "id" (#id h) @ u16 "flags" (packFlags h)
+        @ u16 "question count" (List.length (#questions m))
+        @ u16 "answer count" (List.length (#answers m))
+        @ u16 "authority count" (List.length (#authority m))
+        @ u16 "additional count" (List.length (#additional m))
       val body =
         List.concat (List.map questionBytes (#questions m))
         @ List.concat (List.map rrBytes (#answers m))
@@ -149,24 +203,30 @@ struct
       val byte = byteOf v
       fun label (pos, len) =
         String.implode (List.tabulate (len, fn k => Char.chr (byte (pos + k))))
-      fun go (pos, acc, retOpt, jumps) =
-        if jumps > 128 then raise Dns "name compression loop"
-        else
-          let val len = byte pos
-          in
-            if len = 0 then
-              (String.concatWith "." (List.rev acc),
-               case retOpt of SOME r => r | NONE => pos + 1)
-            else if len >= 0xC0 then
-              let
-                val ptr = (len - 0xC0) * 256 + byte (pos + 1)
-                val retOpt' = case retOpt of SOME _ => retOpt | NONE => SOME (pos + 2)
-              in go (ptr, acc, retOpt', jumps + 1) end
-            else if len <= 63 then
-              go (pos + 1 + len, label (pos + 1, len) :: acc, retOpt, jumps)
-            else raise Dns "illegal label length octet"
-          end
-    in go (start, [], NONE, 0) end
+      (* used: wire octets of the name so far, counting the final root label.
+         A pointer must go backwards, and any loop that does so passes through
+         a label, so the length limit ends it. *)
+      fun go (pos, acc, retOpt, used) =
+        let val len = byte pos
+        in
+          if len = 0 then
+            (String.concatWith "." (List.rev acc),
+             case retOpt of SOME r => r | NONE => pos + 1)
+          else if len >= 0xC0 then
+            let
+              val ptr = (len - 0xC0) * 256 + byte (pos + 1)
+              val retOpt' = case retOpt of SOME _ => retOpt | NONE => SOME (pos + 2)
+            in
+              if ptr >= pos then raise Dns "compression pointer does not point backwards"
+              else go (ptr, acc, retOpt', used)
+            end
+          else if len <= 63 then
+            if used + len + 1 > maxName then raise Dns "name exceeds 255 bytes"
+            else go (pos + 1 + len, escapeLabel (label (pos + 1, len)) :: acc,
+                     retOpt, used + len + 1)
+          else raise Dns "illegal label length octet"
+        end
+    in go (start, [], NONE, 1) end
 
   fun decode v =
     let
@@ -211,8 +271,18 @@ struct
           val qclass = u16at (p + 2)
         in ({ qname = name, qtype = qtype, qclass = qclass }, p + 4) end
 
+      (* RDATA must fill its RDLENGTH exactly: a field that ends anywhere else
+         would be read out of the record that follows. *)
+      fun endsAt (stop, pos) =
+        if pos = stop then () else raise Dns "rdata does not match rdlength"
+
+      (* a name that is the last field of an RDATA ending at stop *)
+      fun lastName (pos, stop) =
+        let val (name, p) = readName (v, pos)
+        in endsAt (stop, p); name end
+
       fun parseTxt (pos, stop) =
-        if pos >= stop then []
+        if pos >= stop then (endsAt (stop, pos); [])
         else
           let
             val l = byte pos
@@ -226,20 +296,25 @@ struct
                   else A (byte off, byte (off + 1), byte (off + 2), byte (off + 3))
           | 28 => if len <> 16 then raise Dns "bad AAAA rdlength"
                   else AAAA (List.tabulate (8, fn k => u16at (off + 2 * k)))
-          | 5  => CNAME (#1 (readName (v, off)))
-          | 2  => NS (#1 (readName (v, off)))
-          | 15 => MX { pref = u16at off, exchange = #1 (readName (v, off + 2)) }
+          | 5  => CNAME (lastName (off, off + len))
+          | 2  => NS (lastName (off, off + len))
+          | 15 => MX { pref = u16at off, exchange = lastName (off + 2, off + len) }
           | 16 => TXT (parseTxt (off, off + len))
           | 6  =>
               let
                 val (mname, p1) = readName (v, off)
                 val (rname, p2) = readName (v, p1)
+                val () = endsAt (off + len, p2 + 20)
               in
                 SOA { mname = mname, rname = rname,
                       serial = u32at p2, refresh = u32at (p2 + 4),
                       retry = u32at (p2 + 8), expire = u32at (p2 + 12),
                       minimum = u32at (p2 + 16) }
               end
+          | 12 => (* PTR: the name may be compressed, and a pointer means nothing
+                     outside this message, so keep it written out in full *)
+              UNKNOWN { rtype = 12,
+                        data = encodeName (lastName (off, off + len)) }
           | other =>
               UNKNOWN { rtype = other,
                         data = Word8VectorSlice.vector

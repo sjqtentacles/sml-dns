@@ -247,6 +247,148 @@ struct
                  (fn () => D.decode (bytes [0,1,2,3,4]))
       val () = Harness.checkRaises "truncated question"
                  (fn () => D.decode (bytes [0,1, 0,0, 0,1, 0,0, 0,0, 0,0, 3,0x63]))
+
+      (* like checkRaises, but only the documented exception counts *)
+      fun raisesDns name f =
+        Harness.check name ((ignore (f ()); false) handle D.Dns _ => true | _ => false)
+
+      (* wire builders: a response header with q questions and a answers, and a
+         class-IN, ttl-0 record *)
+      fun hdrBytes (q, a) = [0,1, 0x80,0, 0,q, 0,a, 0,0, 0,0]
+      fun rrWire (owner, ty, rd) =
+        owner @ [0,ty, 0,1, 0,0,0,0, 0,List.length rd] @ rd
+      val exName = [7,0x65,0x78,0x61,0x6d,0x70,0x6c,0x65, 3,0x63,0x6f,0x6d, 0]
+      fun answersOf rrs =
+        List.map #rdata
+          (#answers (D.decode (bytes (hdrBytes (0, List.length rrs) @ List.concat rrs))))
+
+      (* ===== RDATA fills RDLENGTH exactly ===== *)
+      val () = Harness.section "rdata must end at rdlength"
+      val nextRR = rrWire (exName, 1, [1,2,3,4])
+      fun misfit (label, ty, rd) =
+        raisesDns label (fn () => answersOf [rrWire ([0], ty, rd), nextRR])
+      val () = misfit ("CNAME with rdlength 0", 5, [])
+      val () = misfit ("CNAME running past rdlength", 5, [7,0x65])
+      val () = misfit ("CNAME with a trailing byte", 5, exName @ [0])
+      val () = misfit ("NS with rdlength 0", 2, [])
+      val () = misfit ("MX with no exchange", 15, [0,10])
+      val () = misfit ("MX with a trailing byte", 15, [0,10] @ exName @ [0])
+      val () = misfit ("PTR with rdlength 0", 12, [])
+      val () = misfit ("TXT string longer than rdlength", 16, [3])
+      val () = misfit ("TXT second string too long", 16, [1,0x61,2,0x62])
+      val soaTail = List.tabulate (20, fn i => i)
+      val () = misfit ("SOA one byte short", 6, [0,0] @ List.take (soaTail, 19))
+      val () = misfit ("SOA one byte long", 6, [0,0] @ soaTail @ [0])
+      val () =
+        case answersOf [rrWire ([0], 5, exName), rrWire ([0], 5, [0xC0,23]),
+                        rrWire ([0], 16, [1,0x61,0]), rrWire ([0], 6, [0,0] @ soaTail)] of
+            [c, p, t, s] =>
+              (checkRdata "exact CNAME" (D.CNAME "example.com", c);
+               checkRdata "exact compressed CNAME" (D.CNAME "example.com", p);
+               checkRdata "exact TXT" (D.TXT ["a", ""], t);
+               Harness.checkInt "exact SOA" (6, D.rtypeOf s))
+          | _ => Harness.check "four answers" false
+
+      (* ===== PTR survives re-encoding ===== *)
+      val () = Harness.section "compressed PTR rdata is resolved"
+      (* offset 12: qname; 29: first answer, its rdata at 41; the second answer
+         points at 41, which moves when names are written out in full *)
+      val ptrMsg =
+        bytes (hdrBytes (1, 2) @ exName @ [0,12, 0,1]
+               @ rrWire ([0xC0,12], 12, [4,0x68,0x6f,0x73,0x74, 0xC0,12])
+               @ rrWire ([0xC0,12], 12, [0xC0,41]))
+      fun ptrNames m =
+        List.map (fn r => case #rdata r of
+                              D.UNKNOWN {rtype = 12, data} => #1 (D.readName (data, 0))
+                            | _ => "?") (#answers m)
+      val twoHosts = ["host.example.com", "host.example.com"]
+      val () = Harness.check "names on decode"
+                 ((ptrNames (D.decode ptrMsg) = twoHosts) handle _ => false)
+      val () = Harness.check "names after encode and decode"
+                 ((ptrNames (D.decode (D.encode (D.decode ptrMsg))) = twoHosts)
+                  handle _ => false)
+
+      (* ===== name length and pointer direction ===== *)
+      val () = Harness.section "names: 255-octet limit, backward pointers"
+      fun lab n = CharVector.tabulate (n, fn _ => #"a")
+      fun dotted ns = String.concatWith "." (List.map lab ns)
+      val () = Harness.checkInt "encode a 255-octet name"
+                 (255, Word8Vector.length (D.encodeName (dotted [63,63,63,61])))
+      val () = raisesDns "encode a 256-octet name" (fn () => D.encodeName (dotted [63,63,63,62]))
+      val () = raisesDns "encode a 257-octet name" (fn () => D.encodeName (dotted [63,63,63,63]))
+      fun labW n = n :: List.tabulate (n, fn _ => 0x61)
+      fun wire ns = bytes (List.concat (List.map labW ns) @ [0])
+      val () = Harness.check "decode a 255-octet name"
+                 (D.readName (wire [63,63,63,61], 0) = (dotted [63,63,63,61], 255))
+      val () = raisesDns "decode a 256-octet name" (fn () => D.readName (wire [63,63,63,62], 0))
+      (* 193 octets at 0, then a 61- or 62-byte label and a pointer to it *)
+      fun joined n = bytes (List.concat (List.map labW [63,63,63]) @ [0] @ labW n @ [0xC0,0])
+      val () = Harness.checkInt "255 octets through a pointer"
+                 (253, size (#1 (D.readName (joined 61, 193))))
+      val () = raisesDns "256 octets through a pointer" (fn () => D.readName (joined 62, 193))
+      val () = raisesDns "forward pointer" (fn () => D.readName (bytes [0xC0,2, 1,0x61,0], 0))
+      val () = raisesDns "pointer to itself" (fn () => D.readName (bytes [0xC0,0], 0))
+      val () = raisesDns "loop through a label" (fn () => D.readName (bytes [1,0x61, 0xC0,0], 2))
+
+      (* ===== escapes ===== *)
+      val () = Harness.section "dots and backslashes inside labels"
+      fun wireTrip (label, ns, text) =
+        (Harness.checkString (label ^ ": text") (text, #1 (D.readName (bytes ns, 0)));
+         Harness.check (label ^ ": back to the same bytes")
+           ((toHex (D.encodeName (#1 (D.readName (bytes ns, 0)))) = toHex (bytes ns))
+            handle _ => false))
+      val () = wireTrip ("dot in label", [3,0x61,0x2e,0x62, 0], "a\\.b")
+      val () = wireTrip ("backslash in label", [2,0x5c,0x61, 1,0x62, 0], "\\\\a.b")
+      val () = wireTrip ("label ending in backslash", [2,0x61,0x5c, 1,0x62, 0], "a\\\\.b")
+      val () = wireTrip ("label that is one dot", [1,0x2e, 0], "\\.")
+      val () = wireTrip ("other bytes unchanged", [3,0x20,0x00,0xff, 0], "\032\000\255")
+      fun encodesTo (label, s, ns) =
+        Harness.checkString label
+          (toHex (bytes ns), toHex (D.encodeName s) handle D.Dns m => m)
+      val () = encodesTo ("decimal escape", "a\\046b", [3,0x61,0x2e,0x62, 0])
+      val () = encodesTo ("decimal escape 255", "\\255", [1,0xff, 0])
+      val () = encodesTo ("escaped dot, then trailing dot", "a\\..", [2,0x61,0x2e, 0])
+      val () = encodesTo ("single dot is the root", ".", [0])
+      val () = raisesDns "decimal escape 256" (fn () => D.encodeName "\\256")
+      val () = raisesDns "short decimal escape" (fn () => D.encodeName "a\\04")
+      val () = raisesDns "lone backslash" (fn () => D.encodeName "a\\")
+      val () = raisesDns "empty label inside" (fn () => D.encodeName "a..b")
+      val () = raisesDns "empty label first" (fn () => D.encodeName ".a")
+      val () = raisesDns "two trailing dots" (fn () => D.encodeName "a..")
+
+      (* ===== encode range checks ===== *)
+      val () = Harness.section "encode rejects values that do not fit"
+      fun hdr (id, opcode, z, rcode) : D.header =
+        { id = id, qr = false, opcode = opcode, aa = false, tc = false,
+          rd = false, ra = false, z = z, rcode = rcode }
+      fun badHdr label h = raisesDns label (fn () => D.encode (emptyMsg (hdr h)))
+      val () = badHdr "id 65536" (65536, 0, 0, 0)
+      val () = badHdr "id ~1" (~1, 0, 0, 0)
+      val () = badHdr "opcode 16" (0, 16, 0, 0)
+      val () = badHdr "opcode 0x200000" (0, 0x200000, 0, 0)
+      val () = badHdr "z 8" (0, 0, 8, 0)
+      val () = badHdr "rcode 16" (0, 0, 0, 16)
+      val () = badHdr "rcode ~1" (0, 0, 0, ~1)
+      fun badRd label rd = raisesDns label (fn () => D.encode (answerMsg rd))
+      val () = badRd "A octet 256" (D.A (1, 2, 3, 256))
+      val () = badRd "A octet ~1" (D.A (~1, 2, 3, 4))
+      val () = badRd "AAAA group 65536" (D.AAAA [0,0,0,0,0,0,0,65536])
+      val () = badRd "MX preference 65536" (D.MX { pref = 65536, exchange = "a" })
+      val () = badRd "rtype 65536" (D.UNKNOWN { rtype = 65536, data = bytes [] })
+      fun blob n = D.UNKNOWN { rtype = 99, data = Word8Vector.tabulate (n, fn _ => 0w1) }
+      val () = badRd "rdata of 65536 bytes" (blob 65536)
+      val () = roundTripRdata ("rdata of 65535 bytes", blob 65535)
+      fun quest (t, c) : D.message =
+        { header = hdr (0, 0, 0, 0), answers = [], authority = [], additional = [],
+          questions = [{ qname = "a", qtype = t, qclass = c }] }
+      val () = raisesDns "qtype 65536" (fn () => D.encode (quest (65536, 1)))
+      val () = raisesDns "qclass 65536" (fn () => D.encode (quest (1, 65536)))
+      val () = raisesDns "class 65536" (fn () => D.encode
+                 { header = hdr (0, 0, 0, 0), questions = [], authority = [], additional = [],
+                   answers = [{ name = "a", class = 65536, ttl = 0w0, rdata = rdA }] })
+      val () = raisesDns "65536 questions" (fn () => D.encode
+                 { header = hdr (0, 0, 0, 0), answers = [], authority = [], additional = [],
+                   questions = List.tabulate (65536, fn _ => { qname = "", qtype = 1, qclass = 1 }) })
     in
       ()
     end
